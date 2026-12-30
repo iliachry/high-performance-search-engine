@@ -117,6 +117,17 @@ mod shape_tests {
     }
 
     #[test]
+    fn a_family_is_tied_to_the_model_it_was_first_used_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let gguf = dir.path().join("model.gguf");
+        std::fs::write(&gguf, "first").unwrap();
+        assert!(matches_source(dir.path(), &gguf));
+        assert!(matches_source(dir.path(), &gguf));
+        std::fs::write(&gguf, "other").unwrap();
+        assert!(!matches_source(dir.path(), &gguf));
+    }
+
+    #[test]
     fn cache_probe_creates_and_cleans_up_in_writable_directory() {
         let temp = tempfile::tempdir().unwrap();
         let cache = temp.path().join("new/cache");
@@ -177,6 +188,33 @@ pub fn model_dir(gguf: &Path) -> PathBuf {
         Some("CodeRankEmbed-f16") => root,
         Some(stem) => root.join(stem),
         None => root.join("unnamed"),
+    }
+}
+
+/// Records which GGUF a compiled family was made from.
+const SOURCE_FILE: &str = "source-model.txt";
+
+/// Whether the family in `dir` belongs to `gguf`. The directory is chosen by
+/// file name only, so a GGUF replaced under the same name would otherwise be
+/// encoded with the old model's weights. A family with no record (they are
+/// installed by hand) is taken to match and recorded.
+fn matches_source(dir: &Path, gguf: &Path) -> bool {
+    let Ok(identity) = crate::embedder::model_identity(gguf) else { return false };
+    let record = dir.join(SOURCE_FILE);
+    match std::fs::read_to_string(&record) {
+        Ok(known) if known.trim() == identity => true,
+        Ok(_) => {
+            eprintln!(
+                "note: the CoreML models in {} were made for another version of {}; using ggml. \
+                 Convert them again, then delete {}",
+                dir.display(), gguf.display(), record.display()
+            );
+            false
+        }
+        Err(_) => {
+            std::fs::write(&record, identity).ok(); // a read-only install stays unrecorded
+            true
+        }
     }
 }
 
@@ -316,7 +354,7 @@ impl CoreMlEncoder {
         }
         docs.sort_by_key(|m| m.seq);
         query.sort_by_key(|m| m.seq);
-        if docs.is_empty() && query.is_empty() {
+        if (docs.is_empty() && query.is_empty()) || !matches_source(&dir, gguf) {
             return None;
         }
         Some(Self { docs, query })

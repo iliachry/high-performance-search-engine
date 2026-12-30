@@ -875,8 +875,13 @@ fn resolve_index(index: Option<&Path>, root: Option<&Path>) -> anyhow::Result<Pa
     }
     // An agent launched in a subdirectory of an indexed repository: the
     // watcher indexes the git work tree, so look upwards before giving up.
-    if let Some((_, ancestor)) = crate::codeindex::find_ancestor_index(root) {
-        return Ok(ancestor);
+    // Not when this root has its own index in an older format: a parent's
+    // results would silently stand in for it until the rebuild.
+    let outdated = crate::segments::is_outdated(&dir);
+    if !outdated {
+        if let Some((_, ancestor)) = crate::codeindex::find_ancestor_index(root) {
+            return Ok(ancestor);
+        }
     }
     // A watcher may be building this very index right now.
     if let Some(status) = crate::daemon::wait_for_idle(&dir, std::time::Duration::from_secs(10))
@@ -895,6 +900,12 @@ fn resolve_index(index: Option<&Path>, root: Option<&Path>) -> anyhow::Result<Pa
                 .unwrap_or_default()
         );
     }
+    anyhow::ensure!(
+        !outdated,
+        "the index for {} was written by another version of hips — rebuild it with `hips index-repo --root {}`",
+        root.display(),
+        root.display()
+    );
     anyhow::bail!(
         "no index for {} yet — build one with `hips index-repo --root {}`",
         root.display(),
@@ -1147,14 +1158,21 @@ fn cmd_search(
     // changes how the caller should read the results.
     #[cfg(feature = "semantic")]
     let embedder = if opts.mode != RankMode::Bm25 {
-        match crate::embedder::Embedder::load() {
+        let loaded = crate::embedder::Embedder::load().and_then(|e| {
+            anyhow::ensure!(
+                crate::codeindex::vectors_match_model(index_dir)?,
+                "the index was embedded with another model or HPS_EMBED_MAX_SEQ; run `hips index-repo`"
+            );
+            Ok(e)
+        });
+        match loaded {
             Ok(e) => Some(e),
             Err(err) => {
                 if opts.mode != RankMode::Hybrid {
                     return Err(err.context(format!("requested {:?} search cannot proceed", opts.mode)));
                 }
                 eprintln!(
-                    "note: CodeRankEmbed unavailable ({err:#}); using lexical BM25 only"
+                    "note: semantic search unavailable ({err:#}); using lexical BM25 only"
                 );
                 opts.mode = RankMode::Bm25;
                 None

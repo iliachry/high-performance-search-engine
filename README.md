@@ -102,6 +102,11 @@ hips status --root .                            # what is indexed, watcher, sess
 hips --version                                  # commit (+ -dirty), features, target it was built from
 ```
 
+Prebuilt archives for macOS, Arch Linux and Windows are on the
+[releases page](https://github.com/jasonthird/high-performance-search-engine/releases).
+Keep `hips` and its `grammars/` directory together and put `hips`, or a symlink
+to it, on your PATH.
+
 The grammar loader pins the `grammars-v1` release. Those assets must be
 published before unbundled first-use downloads can succeed. For a checkout
 before that release, or for offline grammar use:

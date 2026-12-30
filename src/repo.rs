@@ -163,18 +163,22 @@ pub fn parse_id(id: &str) -> Option<(&str, usize, usize)> {
 /// gone or the range no longer exists (a stale hit after an edit).
 pub fn snippet_for(root: &Path, id: &str, max_lines: usize) -> Option<String> {
     let (path, start, end) = parse_id(id)?;
+    // The walk skips symlinks, but the file may have been replaced by one
+    // since: never show lines from outside the repository.
+    let abs = root.join(path).canonicalize().ok()?;
+    if !abs.starts_with(root.canonicalize().ok()?) {
+        return None;
+    }
     let text = if is_pdf(path) {
         // A PDF hit's line range is over the extracted text, so re-extract
         // to show it. Slower than a file read, but only on the snippet path.
-        pdf_text(&root.join(path))?
+        pdf_text(&abs)?
     } else if crate::office::is_office(path) {
-        let abs = root.join(path);
         crate::office::extract(&abs, &fs::read(&abs).ok()?)?.text()
     } else if crate::notebook::is_notebook(path) {
-        let abs = root.join(path);
         crate::notebook::extract(&abs, &fs::read(&abs).ok()?)?.text()
     } else {
-        fs::read_to_string(root.join(path)).ok()?
+        fs::read_to_string(&abs).ok()?
     };
     let take = (end + 1).saturating_sub(start).min(max_lines);
     let body: Vec<&str> = text
@@ -507,19 +511,28 @@ pub fn walk(root: &Path) -> anyhow::Result<Vec<SourceFile>> {
     ignores.push_git_excludes(&root);
     ignores.push_dir(&root, "");
     let mut out = Vec::new();
-    walk_dir(&root, "", &ignores, &mut out);
+    walk_dir(&root, "", &ignores, &mut out)?;
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(out)
 }
 
-fn walk_dir(dir: &Path, prefix: &str, ignores: &IgnoreSet, out: &mut Vec<SourceFile>) {
+fn walk_dir(dir: &Path, prefix: &str, ignores: &IgnoreSet, out: &mut Vec<SourceFile>) -> anyhow::Result<()> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
-        // An unreadable directory is not fatal: skip it and keep indexing.
-        Err(_) => return,
+        // Removed since its parent was listed.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        // A directory we may not read is not fatal, but say what is missing.
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            eprintln!("warning: skipping unreadable directory {}: {e}", dir.display());
+            return Ok(());
+        }
+        // Anything else (an I/O error) may pass: failing keeps the installed
+        // index, where skipping would drop every file below from it.
+        Err(e) => return Err(e).with_context(|| format!("read directory {}", dir.display())),
     };
     let mut dirs = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read directory {}", dir.display()))?;
         let name = entry.file_name().to_string_lossy().to_string();
         let rel = if prefix.is_empty() {
             name.clone()
@@ -569,19 +582,20 @@ fn walk_dir(dir: &Path, prefix: &str, ignores: &IgnoreSet, out: &mut Vec<SourceF
     // extension (a nested .gitignore applies only below its own directory),
     // which also removes the push/truncate stack discipline the serial
     // version needed. Determinism comes from the final sort in `walk`.
-    let sub: Vec<Vec<SourceFile>> = dirs
+    let sub = dirs
         .par_iter()
         .map(|(path, rel)| {
             let mut scoped = ignores.clone();
             scoped.push_dir(path, rel);
             let mut sub_out = Vec::new();
-            walk_dir(path, rel, &scoped, &mut sub_out);
-            sub_out
+            walk_dir(path, rel, &scoped, &mut sub_out)?;
+            Ok(sub_out)
         })
-        .collect();
+        .collect::<anyhow::Result<Vec<Vec<SourceFile>>>>()?;
     for mut files in sub {
         out.append(&mut files);
     }
+    Ok(())
 }
 
 fn is_source(name: &str) -> bool {
@@ -1664,6 +1678,21 @@ mod walk_tests {
     fn write(path: &Path, text: &str) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snippets_do_not_follow_symlinks_out_of_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        write(&root.join("src/real.rs"), "fn inside() {}\n");
+        write(&dir.path().join("secret.txt"), "outside\n");
+        std::os::unix::fs::symlink(dir.path().join("secret.txt"), root.join("link.rs")).unwrap();
+        std::os::unix::fs::symlink(root.join("src/real.rs"), root.join("alias.rs")).unwrap();
+        assert_eq!(snippet_for(&root, "src/real.rs:1-1", 5).as_deref(), Some("fn inside() {}"));
+        assert_eq!(snippet_for(&root, "alias.rs:1-1", 5).as_deref(), Some("fn inside() {}"));
+        assert_eq!(snippet_for(&root, "link.rs:1-1", 5), None);
+        assert_eq!(snippet_for(&root, "../secret.txt:1-1", 5), None);
     }
 
     #[test]

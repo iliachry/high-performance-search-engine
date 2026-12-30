@@ -47,6 +47,13 @@ pub fn migrate_v3_to_v4(dir: &Path) -> anyhow::Result<usize> {
     let remove_stopwords = u64_at(40) != 0;
     let avg_doc_len = f32::from_bits(u64_at(48) as u32);
 
+    for i in 0..V3_NUM_SECTIONS {
+        let (off, len) = (u64_at(56 + i * 16), u64_at(64 + i * 16));
+        anyhow::ensure!(
+            off % 8 == 0 && off.checked_add(len).is_some_and(|end| end <= meta.len() as u64),
+            "corrupt v3 index: section {i} exceeds meta.bin"
+        );
+    }
     let section = |i: usize| -> &[u8] {
         let off = u64_at(56 + i * 16) as usize;
         let len = u64_at(64 + i * 16) as usize;
@@ -69,60 +76,51 @@ pub fn migrate_v3_to_v4(dir: &Path) -> anyhow::Result<usize> {
     let num_terms = term_dfs.len();
     let num_blocks = block_max_doc_ids.len();
 
-    // Recompute impact pairs by decoding every block once, in parallel
-    // over terms.
+    anyhow::ensure!(
+        region_offsets.len() > num_terms && block_rows.len() > num_terms && block_byte_offsets.len() == num_blocks,
+        "corrupt v3 index: section sizes disagree"
+    );
+
+    // Recompute impact pairs by decoding every block once, in parallel over
+    // terms. Workers return their pairs instead of writing in place: the row
+    // ranges come from the file, so nothing guarantees they are disjoint.
+    type Impacts = (std::ops::Range<usize>, Vec<(u32, u32)>);
+    let per_term: Vec<Impacts> = (0..num_terms)
+        .into_par_iter()
+        .map(|slot| -> anyhow::Result<Impacts> {
+            let corrupt = || format!("corrupt v3 index: bad block range for term {slot}");
+            let region = postings
+                .get(region_offsets[slot] as usize..region_offsets[slot + 1] as usize)
+                .with_context(corrupt)?;
+            let rows = block_rows[slot] as usize..block_rows[slot + 1] as usize;
+            let offsets = block_byte_offsets.get(rows.clone()).with_context(corrupt)?;
+            let mut decoded = Vec::new();
+            let mut impacts = Vec::with_capacity(offsets.len());
+            for &offset in offsets {
+                let block = region.get(offset as usize..).with_context(corrupt)?;
+                compress::decode_block(block, &mut decoded);
+                let max_tf = decoded.iter().map(|p| p.tf).max().unwrap_or(1);
+                let mut min_len = u32::MAX;
+                for p in &decoded {
+                    min_len = min_len.min(*doc_lens.get(p.doc_id as usize).with_context(corrupt)?);
+                }
+                impacts.push((max_tf, if decoded.is_empty() { 1 } else { min_len }));
+            }
+            Ok((rows, impacts))
+        })
+        .collect::<anyhow::Result<_>>()?;
+
     let mut block_max_tfs = vec![0u32; num_blocks];
     let mut block_min_lens = vec![0u32; num_blocks];
-    let mut term_max_tfs = vec![0u32; num_terms];
-    let mut term_min_lens = vec![0u32; num_terms];
-    {
-        // Disjoint per-term block ranges allow parallel writes.
-        struct SendPtr<T>(*mut T);
-        unsafe impl<T> Send for SendPtr<T> {}
-        unsafe impl<T> Sync for SendPtr<T> {}
-        impl<T> SendPtr<T> {
-            /// # Safety
-            /// `idx` must be in bounds and not written concurrently.
-            unsafe fn write(&self, idx: usize, value: T) {
-                unsafe { self.0.add(idx).write(value) };
-            }
+    let mut term_max_tfs = Vec::with_capacity(num_terms);
+    let mut term_min_lens = Vec::with_capacity(num_terms);
+    for (rows, impacts) in per_term {
+        term_max_tfs.push(impacts.iter().map(|i| i.0).max().unwrap_or(1).max(1));
+        term_min_lens.push(impacts.iter().map(|i| i.1).min().unwrap_or(u32::MAX).clamp(1, u32::MAX - 1));
+        for (row, (max_tf, min_len)) in rows.zip(impacts) {
+            block_max_tfs[row] = max_tf;
+            block_min_lens[row] = min_len;
         }
-        let p_btf = SendPtr(block_max_tfs.as_mut_ptr());
-        let p_bml = SendPtr(block_min_lens.as_mut_ptr());
-        let p_ttf = SendPtr(term_max_tfs.as_mut_ptr());
-        let p_tml = SendPtr(term_min_lens.as_mut_ptr());
-
-        (0..num_terms).into_par_iter().for_each(|slot| {
-            let region =
-                &postings[region_offsets[slot] as usize..region_offsets[slot + 1] as usize];
-            let rows = block_rows[slot] as usize..block_rows[slot + 1] as usize;
-            let mut decoded = Vec::new();
-            let mut t_max_tf = 1u32;
-            let mut t_min_len = u32::MAX;
-            for (bi, row) in rows.clone().enumerate() {
-                let offset = block_byte_offsets[row] as usize;
-                compress::decode_block(&region[offset..], &mut decoded);
-                let max_tf = decoded.iter().map(|p| p.tf).max().unwrap_or(1);
-                let min_len = decoded
-                    .iter()
-                    .map(|p| doc_lens[p.doc_id as usize])
-                    .min()
-                    .unwrap_or(1);
-                // SAFETY: each term writes only its own block rows / slot.
-                unsafe {
-                    p_btf.write(row, max_tf);
-                    p_bml.write(row, min_len);
-                }
-                t_max_tf = t_max_tf.max(max_tf);
-                t_min_len = t_min_len.min(min_len);
-                let _ = bi;
-            }
-            // SAFETY: as above.
-            unsafe {
-                p_ttf.write(slot, t_max_tf);
-                p_tml.write(slot, t_min_len.clamp(1, u32::MAX - 1));
-            }
-        });
     }
 
     // ids.bin from the doc store.
@@ -158,4 +156,72 @@ pub fn migrate_v3_to_v4(dir: &Path) -> anyhow::Result<usize> {
     storage::write_meta(&sections, (&dict_groups, &dict_bytes), dir)
         .context("failed to write v4 metadata")?;
     Ok(num_terms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::indexer::{build_index_weighted_ex, InputDoc};
+
+    /// A v4 index and the same index with its metadata laid out as v3.
+    fn v3_index(dir: &Path) -> Vec<u8> {
+        let docs: Vec<InputDoc> = (0..700)
+            .map(|i| InputDoc {
+                id: format!("doc-{i}"),
+                title: format!("title {}", i % 7),
+                body: format!("common {}word{}", "again ".repeat(i % 5), i % 90),
+            })
+            .collect();
+        let index =
+            build_index_weighted_ex(&docs, true, 2, 128, crate::reorder::ReorderStrategy::None, false);
+        storage::save_index(&index, dir).unwrap();
+        let v4 = std::fs::read(dir.join("meta.bin")).unwrap();
+        let word = |at: usize| u64::from_le_bytes(v4[at..at + 8].try_into().unwrap()) as usize;
+        let section = |i: usize| v4[word(56 + i * 16)..][..word(64 + i * 16)].to_vec();
+        // v3 order; the dropped score sections (5 and 8) stay empty.
+        let sections = [Some(0), Some(1), Some(2), Some(3), Some(4), None, Some(7), Some(8), None,
+            Some(11), Some(12), Some(13)]
+            .map(|s| s.map(section).unwrap_or_default());
+        let mut v3 = V3_MAGIC.to_vec();
+        v3.extend(3u64.to_le_bytes());
+        v3.extend(&v4[16..56]);
+        let mut at = 56 + 16 * V3_NUM_SECTIONS;
+        for s in &sections {
+            v3.extend((at as u64).to_le_bytes());
+            v3.extend((s.len() as u64).to_le_bytes());
+            at += s.len().next_multiple_of(8);
+        }
+        for s in &sections {
+            v3.extend(s);
+            v3.resize(v3.len().next_multiple_of(8), 0);
+        }
+        std::fs::write(dir.join("meta.bin"), v3).unwrap();
+        v4
+    }
+
+    #[test]
+    fn migration_restores_the_same_v4_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let v4 = v3_index(dir.path());
+        migrate_v3_to_v4(dir.path()).unwrap();
+        assert!(std::fs::read(dir.path().join("meta.bin")).unwrap() == v4, "metadata differs");
+        storage::load_index(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn corrupt_block_rows_are_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        v3_index(dir.path());
+        let meta = dir.path().join("meta.bin");
+        let good = std::fs::read(&meta).unwrap();
+        let rows = u64::from_le_bytes(good[56 + V3_BLOCK_ROWS * 16..][..8].try_into().unwrap()) as usize;
+        for bad_row in [u32::MAX, 1 << 20] {
+            let mut bad = good.clone();
+            bad[rows + 4..rows + 8].copy_from_slice(&bad_row.to_le_bytes());
+            std::fs::write(&meta, &bad).unwrap();
+            let error = migrate_v3_to_v4(dir.path()).unwrap_err();
+            assert!(error.to_string().contains("corrupt v3 index"), "{error:#}");
+        }
+        assert!(storage::load_index(dir.path()).is_err(), "nothing may be written");
+    }
 }

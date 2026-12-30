@@ -155,7 +155,23 @@ impl SearchableIndex for SegmentView<'_> {
 
 fn read_manifest(dir: &Path) -> anyhow::Result<Manifest> {
     let file = File::open(dir.join(MANIFEST_FILE)).context("failed to open manifest")?;
-    bincode::deserialize_from(BufReader::new(file)).context("failed to parse manifest")
+    let manifest: Manifest =
+        bincode::deserialize_from(BufReader::new(file)).context("failed to parse manifest")?;
+    // Names are joined to `dir`, and merging deletes what they point at: only
+    // accept the ones writers generate, never a path out of the index.
+    for entry in &manifest.segments {
+        anyhow::ensure!(
+            is_segment_name(&entry.name),
+            "corrupt manifest: invalid segment name {:?}",
+            entry.name
+        );
+    }
+    Ok(manifest)
+}
+
+fn is_segment_name(name: &str) -> bool {
+    name.strip_prefix("seg-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn write_manifest(dir: &Path, manifest: &Manifest) -> anyhow::Result<()> {

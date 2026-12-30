@@ -2,7 +2,7 @@ name: Release builds
 
 # Builds hips (with CodeRankEmbed) and its grammar libraries for each
 # platform, as hips-<target>.tar.gz: `hips` (or `hips.exe`) beside a
-# `grammars/` directory for HIPS_GRAMMAR_DIR. The VS Code extension
+# `grammars/` directory, which it finds by itself. The VS Code extension
 # (jasonthird/hips-vscode) bundles these archives. Pushing to a release/**
 # branch or running the workflow manually produces artifacts only; a v* tag
 # also publishes a GitHub release.
@@ -38,7 +38,7 @@ jobs:
       # Before checkout: the submodule fetch needs git inside the container.
       - name: Install Arch build dependencies
         if: matrix.container
-        run: pacman -Syu --noconfirm --needed base-devel git rust cmake shaderc vulkan-headers spirv-headers vulkan-icd-loader
+        run: pacman -Syu --noconfirm --needed base-devel git python rust cmake shaderc vulkan-headers spirv-headers vulkan-icd-loader
       - uses: actions/checkout@v4
         with:
           submodules: true
@@ -76,6 +76,9 @@ jobs:
             cp target/release/hips "$stage/"
             cp grammars/target/release/libhips_grammar_*.{so,dylib} "$stage/grammars/" 2>/dev/null || true
           fi
+          cp LICENSE README.md "$stage/"
+          py=$(command -v python3 || command -v python)
+          "$py" packaging/third_party_licenses.py ${{ matrix.target }} > "$stage/THIRD-PARTY-LICENSES.txt"
           echo "grammars packaged: $(ls "$stage/grammars" | wc -l)"
           tar -C "$stage" -czf "dist/hips-${{ matrix.target }}.tar.gz" .
           cd dist
@@ -102,4 +105,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes 'hips binaries with grammar libraries, per platform. Each archive holds `hips` and a `grammars/` directory for `HIPS_GRAMMAR_DIR`.'
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes 'hips binaries with grammar libraries, per platform. Each archive holds `hips` and a `grammars/` directory: keep them together, and put `hips` (or a symlink to it) on your PATH.'

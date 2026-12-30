@@ -576,3 +576,32 @@ fn failed_delete_can_be_followed_by_merge_without_stale_tombstones() {
     writer.merge_all().unwrap();
     assert_eq!(SegmentedIndex::open(dir).unwrap().num_docs_live(), 3);
 }
+
+/// Merging deletes the directories the manifest names, so a manifest naming
+/// anything but a generated segment must be refused before that.
+#[test]
+fn manifest_naming_a_path_outside_the_index_is_refused() {
+    let base = std::env::temp_dir().join(format!("hips-seg-escape-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    let dir = base.join("index");
+    let mut writer = SegmentedWriter::open_or_create(&dir, true, 1).unwrap();
+    writer.add_documents(&generate_docs(5, 20, 1, "a")).unwrap();
+    drop(writer);
+    let victim = base.join("victim-dir");
+    std::fs::rename(dir.join("seg-000000"), &victim).unwrap();
+    let manifest = dir.join("manifest.bin");
+    let bytes = std::fs::read(&manifest).unwrap();
+    let at = bytes.windows(10).position(|w| w == b"seg-000000").unwrap();
+    // The name is length-prefixed (u64): replace both.
+    let name = b"../victim-dir";
+    let mut bad = bytes[..at - 8].to_vec();
+    bad.extend((name.len() as u64).to_le_bytes());
+    bad.extend(name);
+    bad.extend(&bytes[at + 10..]);
+    std::fs::write(&manifest, bad).unwrap();
+    let error = SegmentedWriter::open_or_create(&dir, true, 1).err().expect("must be refused");
+    assert!(format!("{error:#}").contains("invalid segment name"), "{error:#}");
+    assert!(SegmentedIndex::open(&dir).is_err());
+    assert!(victim.is_dir());
+    std::fs::remove_dir_all(&base).ok();
+}

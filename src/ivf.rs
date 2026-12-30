@@ -153,7 +153,7 @@ impl IvfIndex {
             .collect();
         ensure!(
             centroids.iter().all(|v| v.is_finite())
-                && docs.iter().all(|d| (d.0 as usize) < k && d.1.is_finite() && d.2.is_finite()),
+                && docs.iter().all(|d| (d.0 as usize) < k && d.1.is_finite() && d.2.is_finite() && d.2 >= 0.0),
             "invalid IVF data"
         );
         Ok(Self { dim, generation, centroids, docs })

@@ -45,8 +45,12 @@ pub(crate) fn load(name: &str) -> Result<LoadedGrammar> {
     );
     // Packages may bundle any subset. Installed libraries take precedence and
     // stay in place; only missing languages use the user's cache/download path.
-    if let Some(dir) = std::env::var_os("HIPS_GRAMMAR_DIR") {
-        let path = PathBuf::from(dir).join(&filename);
+    // An explicit directory comes first, then the `grammars/` a release archive
+    // ships beside the executable.
+    let explicit = std::env::var_os("HIPS_GRAMMAR_DIR").map(PathBuf::from);
+    let beside = std::env::current_exe().ok().and_then(|exe| beside_executable(&exe));
+    for dir in explicit.into_iter().chain(beside) {
+        let path = dir.join(&filename);
         if path.is_file() {
             return open(&path);
         }
@@ -62,6 +66,12 @@ pub(crate) fn load(name: &str) -> Result<LoadedGrammar> {
         download(&url, &path)?;
     }
     open(&path)
+}
+
+/// `grammars/` next to the real executable, through any symlink on the PATH.
+fn beside_executable(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.canonicalize().ok()?.parent()?.join("grammars");
+    dir.is_dir().then_some(dir)
 }
 
 fn open(path: &Path) -> Result<LoadedGrammar> {
@@ -104,6 +114,23 @@ mod tests {
         thread,
         time::Duration,
     };
+
+    #[test]
+    fn finds_grammars_beside_the_real_executable() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("hips");
+        std::fs::write(&exe, "").unwrap();
+        assert!(beside_executable(&exe).is_none());
+        std::fs::create_dir(dir.path().join("grammars")).unwrap();
+        let expected = dir.path().canonicalize().unwrap().join("grammars");
+        assert_eq!(beside_executable(&exe), Some(expected.clone()));
+        #[cfg(unix)]
+        {
+            let bin = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(&exe, bin.path().join("hips")).unwrap();
+            assert_eq!(beside_executable(&bin.path().join("hips")), Some(expected));
+        }
+    }
 
     // Exercise real HTTP streaming, validation, dlopen, and cache publication.
     fn serve(checksum: String, body: Vec<u8>) -> (String, thread::JoinHandle<()>) {

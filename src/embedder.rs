@@ -163,7 +163,7 @@ const DOC_INPUT_VERSION: u32 = 1;
 /// its first and last MiB (the GGUF header and the last weights). Different
 /// models, or a re-trained one of the same shape, differ; a re-download of
 /// the same file does not.
-fn model_identity(path: &Path) -> anyhow::Result<String> {
+pub(crate) fn model_identity(path: &Path) -> anyhow::Result<String> {
     use sha2::{Digest, Sha256};
     use std::io::{Read, Seek, SeekFrom};
     const WINDOW: u64 = 1 << 20;

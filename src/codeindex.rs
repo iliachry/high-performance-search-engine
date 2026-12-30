@@ -218,6 +218,16 @@ pub fn default_index_dir(root: &Path) -> PathBuf {
     cache_root().join(format!("{name}-{h:016x}"))
 }
 
+/// Whether the vectors in `index_dir` were encoded under the recipe queries
+/// use now. Vectors of different models are not comparable, and nothing about
+/// their shape says so. True when unknown (not a repository index).
+#[cfg(feature = "semantic")]
+pub fn vectors_match_model(index_dir: &Path) -> anyhow::Result<bool> {
+    let Ok(manifest) = Manifest::load(index_dir) else { return Ok(true) };
+    let (current, is_default) = crate::embedder::embedding_recipe()?;
+    Ok(manifest.embedding_recipe.map_or(is_default, |r| r == current))
+}
+
 /// The nearest ancestor of `root` (excluding `root` itself) that has an
 /// index, as `(ancestor, index_dir)`. Lets a caller in a subdirectory of an
 /// indexed repository search without naming the repository.
